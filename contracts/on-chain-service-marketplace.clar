@@ -9,6 +9,8 @@
 (define-constant ERR_INVALID_STATUS (err u107))
 (define-constant ERR_ALREADY_EXISTS (err u108))
 (define-constant ERR_PAYMENT_FAILED (err u109))
+(define-constant ERR_PACKAGE_NOT_FOUND (err u110))
+(define-constant ERR_INVALID_TIER (err u111))
 
 (define-data-var next-service-id uint u1)
 (define-data-var next-job-id uint u1)
@@ -39,7 +41,8 @@
     status: (string-ascii 20),
     created-at: uint,
     deadline: uint,
-    escrow-amount: uint
+    escrow-amount: uint,
+    package-tier: uint
   }
 )
 
@@ -66,6 +69,19 @@
 
 (define-map balances principal uint)
 
+(define-map service-packages
+  { service-id: uint, tier: uint }
+  {
+    name: (string-ascii 50),
+    description: (string-ascii 300),
+    price: uint,
+    delivery-time: uint,
+    revisions: uint,
+    features: (string-ascii 200),
+    is-active: bool
+  }
+)
+
 (define-read-only (get-service (service-id uint))
   (map-get? services { service-id: service-id })
 )
@@ -88,6 +104,10 @@
 
 (define-read-only (get-platform-fee-rate)
   (var-get platform-fee-rate)
+)
+
+(define-read-only (get-service-package (service-id uint) (tier uint))
+  (map-get? service-packages { service-id: service-id, tier: tier })
 )
 
 (define-public (create-provider-profile (name (string-ascii 50)) (bio (string-ascii 200)) (skills (string-ascii 100)))
@@ -135,6 +155,50 @@
   )
 )
 
+(define-public (create-service-package 
+  (service-id uint) 
+  (tier uint) 
+  (name (string-ascii 50)) 
+  (description (string-ascii 300)) 
+  (price uint) 
+  (delivery-time uint) 
+  (revisions uint) 
+  (features (string-ascii 200)))
+  (let ((service (unwrap! (map-get? services { service-id: service-id }) ERR_SERVICE_NOT_FOUND)))
+    (asserts! (is-eq (get provider service) tx-sender) ERR_NOT_SERVICE_PROVIDER)
+    (asserts! (> price u0) ERR_INVALID_AMOUNT)
+    (asserts! (> delivery-time u0) ERR_INVALID_AMOUNT)
+    (asserts! (<= tier u3) ERR_INVALID_TIER)
+    (asserts! (> tier u0) ERR_INVALID_TIER)
+    
+    (ok (map-set service-packages
+      { service-id: service-id, tier: tier }
+      {
+        name: name,
+        description: description,
+        price: price,
+        delivery-time: delivery-time,
+        revisions: revisions,
+        features: features,
+        is-active: true
+      }
+    ))
+  )
+)
+
+(define-public (update-package-status (service-id uint) (tier uint) (is-active bool))
+  (let (
+    (service (unwrap! (map-get? services { service-id: service-id }) ERR_SERVICE_NOT_FOUND))
+    (package (unwrap! (map-get? service-packages { service-id: service-id, tier: tier }) ERR_PACKAGE_NOT_FOUND))
+  )
+    (asserts! (is-eq (get provider service) tx-sender) ERR_NOT_SERVICE_PROVIDER)
+    (ok (map-set service-packages
+      { service-id: service-id, tier: tier }
+      (merge package { is-active: is-active })
+    ))
+  )
+)
+
 (define-public (update-service-status (service-id uint) (is-active bool))
   (let ((service (unwrap! (map-get? services { service-id: service-id }) ERR_SERVICE_NOT_FOUND)))
     (asserts! (is-eq (get provider service) tx-sender) ERR_NOT_SERVICE_PROVIDER)
@@ -168,7 +232,48 @@
         status: "in-progress",
         created-at: stacks-block-height,
         deadline: (+ stacks-block-height (get delivery-time service)),
-        escrow-amount: total-amount
+        escrow-amount: total-amount,
+        package-tier: u0
+      }
+    )
+    
+    (map-set services
+      { service-id: service-id }
+      (merge service { total-orders: (+ (get total-orders service) u1) })
+    )
+    
+    (var-set next-job-id (+ job-id u1))
+    (ok job-id)
+  )
+)
+
+(define-public (hire-service-package (service-id uint) (tier uint))
+  (let (
+    (service (unwrap! (map-get? services { service-id: service-id }) ERR_SERVICE_NOT_FOUND))
+    (package (unwrap! (map-get? service-packages { service-id: service-id, tier: tier }) ERR_PACKAGE_NOT_FOUND))
+    (job-id (var-get next-job-id))
+    (package-price (get price package))
+    (platform-fee (/ (* package-price (var-get platform-fee-rate)) u10000))
+    (total-amount (+ package-price platform-fee))
+  )
+    (asserts! (get is-active service) ERR_SERVICE_NOT_AVAILABLE)
+    (asserts! (get is-active package) ERR_SERVICE_NOT_AVAILABLE)
+    (asserts! (not (is-eq tx-sender (get provider service))) ERR_UNAUTHORIZED)
+    
+    (try! (stx-transfer? total-amount tx-sender (as-contract tx-sender)))
+    
+    (map-set jobs
+      { job-id: job-id }
+      {
+        service-id: service-id,
+        client: tx-sender,
+        provider: (get provider service),
+        amount: package-price,
+        status: "in-progress",
+        created-at: stacks-block-height,
+        deadline: (+ stacks-block-height (get delivery-time package)),
+        escrow-amount: total-amount,
+        package-tier: tier
       }
     )
     
@@ -302,14 +407,11 @@
   (let ((balance (get-balance tx-sender)))
     (asserts! (> balance u0) ERR_INVALID_AMOUNT)
     (map-delete balances tx-sender)
-    (try! (stx-transfer? balance (as-contract tx-sender) tx-sender))
+    (try! (as-contract (stx-transfer? balance tx-sender tx-sender)))
     (ok balance)
   )
 )
 
-;; (define-public (set-platform-fee-rate (new-rate uint))
-;;   (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
-;;   (asserts! (<= new-rate u1000) ERR_INVALID_AMOUNT)
-;;   (ok (var-set platform-fee-rate new-rate))
-;; )
-;; s
+
+
+
