@@ -11,6 +11,7 @@
 (define-constant ERR_PAYMENT_FAILED (err u109))
 (define-constant ERR_PACKAGE_NOT_FOUND (err u110))
 (define-constant ERR_INVALID_TIER (err u111))
+(define-constant ERR_METRICS_NOT_FOUND (err u112))
 
 (define-data-var next-service-id uint u1)
 (define-data-var next-job-id uint u1)
@@ -69,6 +70,16 @@
 
 (define-map balances principal uint)
 
+(define-map provider-metrics
+  { provider: principal }
+  {
+    total-jobs: uint,
+    completed-on-time: uint,
+    disputed-jobs: uint,
+    reliability-score: uint
+  }
+)
+
 (define-map service-packages
   { service-id: uint, tier: uint }
   {
@@ -110,10 +121,14 @@
   (map-get? service-packages { service-id: service-id, tier: tier })
 )
 
+(define-read-only (get-provider-metrics (provider principal))
+  (map-get? provider-metrics { provider: provider })
+)
+
 (define-public (create-provider-profile (name (string-ascii 50)) (bio (string-ascii 200)) (skills (string-ascii 100)))
   (let ((existing-profile (map-get? provider-profiles { provider: tx-sender })))
     (asserts! (is-none existing-profile) ERR_ALREADY_EXISTS)
-    (ok (map-set provider-profiles
+    (map-set provider-profiles
       { provider: tx-sender }
       {
         name: name,
@@ -122,6 +137,15 @@
         total-earnings: u0,
         completed-jobs: u0,
         average-rating: u0
+      }
+    )
+    (ok (map-set provider-metrics
+      { provider: tx-sender }
+      {
+        total-jobs: u0,
+        completed-on-time: u0,
+        disputed-jobs: u0,
+        reliability-score: u100
       }
     ))
   )
@@ -305,19 +329,20 @@
     (provider (get provider job))
     (platform-fee (/ (* (get amount job) (var-get platform-fee-rate)) u10000))
     (provider-amount (get amount job))
+    (is-on-time (< stacks-block-height (get deadline job)))
   )
     (asserts! (is-eq (get client job) tx-sender) ERR_NOT_CLIENT)
     (asserts! (is-eq (get status job) "completed") ERR_INVALID_STATUS)
-    
+
     (try! (as-contract (stx-transfer? provider-amount tx-sender provider)))
     (try! (as-contract (stx-transfer? platform-fee tx-sender CONTRACT_OWNER)))
-    
+
     (map-set jobs
       { job-id: job-id }
       (merge job { status: "paid", escrow-amount: u0 })
     )
-    
-    (let ((current-profile (default-to 
+
+    (let ((current-profile (default-to
       { name: "", bio: "", skills: "", total-earnings: u0, completed-jobs: u0, average-rating: u0 }
       (map-get? provider-profiles { provider: provider }))))
       (map-set provider-profiles
@@ -328,7 +353,28 @@
         })
       )
     )
-    
+
+    (let ((current-metrics (default-to
+      { total-jobs: u0, completed-on-time: u0, disputed-jobs: u0, reliability-score: u100 }
+      (map-get? provider-metrics { provider: provider }))))
+      (let (
+        (new-total-jobs (+ (get total-jobs current-metrics) u1))
+        (new-on-time (if is-on-time (+ (get completed-on-time current-metrics) u1) (get completed-on-time current-metrics)))
+        (on-time-rate (/ (* new-on-time u100) new-total-jobs))
+        (dispute-rate (/ (* (get disputed-jobs current-metrics) u100) new-total-jobs))
+        (new-score (if (> dispute-rate u20) (- on-time-rate u20) on-time-rate))
+      )
+        (map-set provider-metrics
+          { provider: provider }
+          (merge current-metrics {
+            total-jobs: new-total-jobs,
+            completed-on-time: new-on-time,
+            reliability-score: new-score
+          })
+        )
+      )
+    )
+
     (ok true)
   )
 )
@@ -337,11 +383,35 @@
   (let ((job (unwrap! (map-get? jobs { job-id: job-id }) ERR_JOB_NOT_FOUND)))
     (asserts! (or (is-eq (get client job) tx-sender) (is-eq (get provider job) tx-sender)) ERR_UNAUTHORIZED)
     (asserts! (or (is-eq (get status job) "in-progress") (is-eq (get status job) "completed")) ERR_INVALID_STATUS)
-    
-    (ok (map-set jobs
+
+    (map-set jobs
       { job-id: job-id }
       (merge job { status: "disputed" })
-    ))
+    )
+
+    (let ((provider (get provider job)))
+      (let ((current-metrics (default-to
+        { total-jobs: u0, completed-on-time: u0, disputed-jobs: u0, reliability-score: u100 }
+        (map-get? provider-metrics { provider: provider }))))
+        (let (
+          (new-disputed-count (+ (get disputed-jobs current-metrics) u1))
+          (total-jobs-count (get total-jobs current-metrics))
+          (dispute-rate (if (> total-jobs-count u0) (/ (* new-disputed-count u100) total-jobs-count) u0))
+          (on-time-rate (if (> total-jobs-count u0) (/ (* (get completed-on-time current-metrics) u100) total-jobs-count) u100))
+          (new-score (if (> dispute-rate u20) (- on-time-rate u20) on-time-rate))
+        )
+          (map-set provider-metrics
+            { provider: provider }
+            (merge current-metrics {
+              disputed-jobs: new-disputed-count,
+              reliability-score: new-score
+            })
+          )
+        )
+      )
+    )
+
+    (ok true)
   )
 )
 
@@ -409,6 +479,25 @@
     (map-delete balances tx-sender)
     (try! (as-contract (stx-transfer? balance tx-sender tx-sender)))
     (ok balance)
+  )
+)
+
+(define-public (recalculate-reliability-score (provider principal))
+  (let ((current-metrics (unwrap! (map-get? provider-metrics { provider: provider }) ERR_METRICS_NOT_FOUND)))
+    (let (
+      (total-jobs (get total-jobs current-metrics))
+      (on-time-count (get completed-on-time current-metrics))
+      (disputed-count (get disputed-jobs current-metrics))
+      (on-time-rate (if (> total-jobs u0) (/ (* on-time-count u100) total-jobs) u100))
+      (dispute-rate (if (> total-jobs u0) (/ (* disputed-count u100) total-jobs) u0))
+      (penalty (if (> dispute-rate u20) u20 u0))
+      (final-score (if (>= on-time-rate penalty) (- on-time-rate penalty) u0))
+    )
+      (ok (map-set provider-metrics
+        { provider: provider }
+        (merge current-metrics { reliability-score: final-score })
+      ))
+    )
   )
 )
 
