@@ -501,6 +501,19 @@
   )
 )
 
-
-
-
+(define-public (cancel-job (job-id uint))
+  (let (
+    (job (unwrap! (map-get? jobs { job-id: job-id }) ERR_JOB_NOT_FOUND))
+    (escrow (get escrow-amount job))
+  )
+    (asserts! (is-eq (get client job) tx-sender) ERR_NOT_CLIENT)
+    (asserts! (is-eq (get status job) "in-progress") ERR_INVALID_STATUS)
+    (asserts! (> escrow u0) ERR_INVALID_AMOUNT)
+    (try! (as-contract (stx-transfer? escrow tx-sender (get client job))))
+    (map-set jobs
+      { job-id: job-id }
+      (merge job { status: "cancelled", escrow-amount: u0 })
+    )
+    (ok true)
+  )
+)
