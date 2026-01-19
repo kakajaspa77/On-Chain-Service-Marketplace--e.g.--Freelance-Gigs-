@@ -12,6 +12,8 @@
 (define-constant ERR_PACKAGE_NOT_FOUND (err u110))
 (define-constant ERR_INVALID_TIER (err u111))
 (define-constant ERR_METRICS_NOT_FOUND (err u112))
+(define-constant ERR_AUTO_FINALIZE_TOO_EARLY (err u113))
+(define-constant AUTO_FINALIZE_PERIOD u144) ;; ~24 hours
 
 (define-data-var next-service-id uint u1)
 (define-data-var next-job-id uint u1)
@@ -91,6 +93,11 @@
     features: (string-ascii 200),
     is-active: bool
   }
+)
+
+(define-map completion-timestamps
+  { job-id: uint }
+  { timestamp: uint }
 )
 
 (define-read-only (get-service (service-id uint))
@@ -311,29 +318,14 @@
   )
 )
 
-(define-public (complete-job (job-id uint))
-  (let ((job (unwrap! (map-get? jobs { job-id: job-id }) ERR_JOB_NOT_FOUND)))
-    (asserts! (is-eq (get provider job) tx-sender) ERR_NOT_SERVICE_PROVIDER)
-    (asserts! (is-eq (get status job) "in-progress") ERR_INVALID_STATUS)
-    
-    (ok (map-set jobs
-      { job-id: job-id }
-      (merge job { status: "completed" })
-    ))
-  )
-)
-
-(define-public (approve-completion (job-id uint))
+(define-private (process-job-finalization (job-id uint) (job {service-id: uint, client: principal, provider: principal, amount: uint, status: (string-ascii 20), created-at: uint, deadline: uint, escrow-amount: uint, package-tier: uint}))
   (let (
-    (job (unwrap! (map-get? jobs { job-id: job-id }) ERR_JOB_NOT_FOUND))
     (provider (get provider job))
     (platform-fee (/ (* (get amount job) (var-get platform-fee-rate)) u10000))
     (provider-amount (get amount job))
-    (is-on-time (< stacks-block-height (get deadline job)))
+    (completion-time (default-to stacks-block-height (get timestamp (map-get? completion-timestamps { job-id: job-id }))))
+    (is-on-time (<= completion-time (get deadline job)))
   )
-    (asserts! (is-eq (get client job) tx-sender) ERR_NOT_CLIENT)
-    (asserts! (is-eq (get status job) "completed") ERR_INVALID_STATUS)
-
     (try! (as-contract (stx-transfer? provider-amount tx-sender provider)))
     (try! (as-contract (stx-transfer? platform-fee tx-sender CONTRACT_OWNER)))
 
@@ -374,8 +366,48 @@
         )
       )
     )
-
     (ok true)
+  )
+)
+
+(define-public (auto-finalize-job (job-id uint))
+  (let (
+    (job (unwrap! (map-get? jobs { job-id: job-id }) ERR_JOB_NOT_FOUND))
+    (completion-entry (unwrap! (map-get? completion-timestamps { job-id: job-id }) ERR_METRICS_NOT_FOUND))
+    (completion-time (get timestamp completion-entry))
+  )
+    (asserts! (is-eq (get provider job) tx-sender) ERR_NOT_SERVICE_PROVIDER)
+    (asserts! (is-eq (get status job) "completed") ERR_INVALID_STATUS)
+    (asserts! (> stacks-block-height (+ completion-time AUTO_FINALIZE_PERIOD)) ERR_AUTO_FINALIZE_TOO_EARLY)
+    
+    (process-job-finalization job-id job)
+  )
+)
+
+(define-public (complete-job (job-id uint))
+  (let ((job (unwrap! (map-get? jobs { job-id: job-id }) ERR_JOB_NOT_FOUND)))
+    (asserts! (is-eq (get provider job) tx-sender) ERR_NOT_SERVICE_PROVIDER)
+    (asserts! (is-eq (get status job) "in-progress") ERR_INVALID_STATUS)
+    
+    (map-set completion-timestamps
+      { job-id: job-id }
+      { timestamp: stacks-block-height }
+    )
+    
+    (ok (map-set jobs
+      { job-id: job-id }
+      (merge job { status: "completed" })
+    ))
+  )
+)
+
+(define-public (approve-completion (job-id uint))
+  (let (
+    (job (unwrap! (map-get? jobs { job-id: job-id }) ERR_JOB_NOT_FOUND))
+  )
+    (asserts! (is-eq (get client job) tx-sender) ERR_NOT_CLIENT)
+    (asserts! (is-eq (get status job) "completed") ERR_INVALID_STATUS)
+    (process-job-finalization job-id job)
   )
 )
 
