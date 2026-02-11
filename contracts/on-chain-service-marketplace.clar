@@ -549,3 +549,28 @@
     (ok true)
   )
 )
+
+(define-public (tip-provider (job-id uint) (amount uint))
+  (let (
+    (job (unwrap! (map-get? jobs { job-id: job-id }) ERR_JOB_NOT_FOUND))
+    (provider (get provider job))
+  )
+    (asserts! (is-eq (get client job) tx-sender) ERR_NOT_CLIENT)
+    (asserts! (is-eq (get status job) "paid") ERR_INVALID_STATUS)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    
+    (try! (stx-transfer? amount tx-sender provider))
+    
+    (let ((current-profile (default-to
+      { name: "", bio: "", skills: "", total-earnings: u0, completed-jobs: u0, average-rating: u0 }
+      (map-get? provider-profiles { provider: provider }))))
+      (map-set provider-profiles
+        { provider: provider }
+        (merge current-profile {
+          total-earnings: (+ (get total-earnings current-profile) amount)
+        })
+      )
+    )
+    (ok true)
+  )
+)
